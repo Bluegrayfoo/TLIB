@@ -65,6 +65,18 @@ pulls the latest `ZSH.zsh` from this repo and overwrites your installed
 `tlib` with it (backing up the old one first as `<path>.bak`), or says
 it's already up to date if nothing changed.
 
+> **Linux/Windows:** untested, but `tlib`'s core install logic (`zsh`,
+> `curl`, `tar`, `python3`) is plain cross-platform Unix tooling, so it
+> should mostly work on Linux — except `zsh` usually isn't installed by
+> default there (`apt install zsh` or your distro's equivalent first),
+> and `language="objc"` in `info.xml` never will work outside macOS,
+> since it links against Apple-only frameworks (`AppKit`/`Foundation`).
+> The optional-toolchain section below is macOS-specific as written
+> (`xcode-select`, and the Go step's filename is hardcoded to `darwin`)
+> — substitute your distro's package manager and the `linux` Go tarball
+> instead. Windows isn't supported at all without something like WSL —
+> `tlib` assumes a real Unix shell.
+
 <details>
 <summary>Only if `tlib doctor` warns about a missing compiler</summary>
 
@@ -92,17 +104,33 @@ on macOS versions older than 13.)
 ## Usage
 
 ```bash
-tlib install RepoName          # or Owner/RepoName, or a github.com URL
+tlib install RepoName          # or Owner/RepoName, or a github.com URL (see below)
 tlib update RepoName           # reinstall only if the repo has new commits
 tlib updateScan                # check every installed repo for new commits
 tlib uninstall RepoName
+tlib docs [CommandOrRepo]      # print an installed package's documentation
 tlib doctor                    # check dependencies
 ```
 
+### Bare repo names
+
+You don't need to know who owns a repo. `tlib install my-tool`,
+`tlib update my-tool`, `tlib uninstall my-tool` and `tlib docs my-tool` all
+work with just the name:
+
+- If a package with that repo name is already installed, tlib uses its owner
+  (case doesn't matter). If two installed packages share the name it stops
+  and asks for `Owner/RepoName`.
+- Otherwise, for `install`, tlib searches GitHub for repos with exactly that
+  name that have an `info.xml` or `make.sh`, ranks the default owner first,
+  then owners you've already installed from, then by stars, and **asks you to
+  confirm** which one before installing anything. With no terminal to ask on
+  (a script or pipe) it prints the candidates and installs nothing; use
+  `Owner/RepoName` there.
+
 ## Publishing your own repo
 
-See [COMPLIANCE.md](COMPLIANCE.md) for the full checklist and every
-possible error message decoded. Short version: add an `info.xml` to the
+See [COMPLIANCE.md](COMPLIANCE.md) for the full checklist. Short version: add an `info.xml` to the
 repo root:
 
 ```xml
@@ -126,6 +154,9 @@ interpreter, and C/C++/Objective-C/Swift/Go/Rust get compiled. A command
 can also use `build="some shell command"` instead of `source`, if it
 needs a build step first.
 
+Add `doc="README.md"` to `<package>` (and/or `doc="docs/my-tool.md"` to a
+`<command>`) and users can read it in the terminal with `tlib docs my-tool`.
+
 <details>
 <summary>Full reference (env vars, exact info.xml spec, legacy repo shape)</summary>
 
@@ -135,7 +166,7 @@ needs a build step first.
 |---|---|---|
 | `TLIB_INSTALL_DIR` | `~/cmds` | Where installed commands are copied |
 | `TLIB_CACHE_DIR` | `~/.tlib` | Where repo downloads and install manifests live |
-| `TLIB_DEFAULT_OWNER` | `Bluegrayfoo` | GitHub owner assumed when `install` is given a bare repo name |
+| `TLIB_DEFAULT_OWNER` | `Bluegrayfoo` | Owner listed first when a bare repo name is searched on GitHub |
 | `TLIB_COLOR` | `always` | `never` disables colored progress output |
 
 ### All `install` forms
