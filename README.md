@@ -104,13 +104,29 @@ on macOS versions older than 13.)
 ## Usage
 
 ```bash
-tlib install RepoName          # or Owner/RepoName, or a github.com URL
+tlib install RepoName          # or Owner/RepoName, or a github.com URL (see below)
 tlib update RepoName           # reinstall only if the repo has new commits
 tlib updateScan                # check every installed repo for new commits
 tlib uninstall RepoName
 tlib docs [CommandOrRepo]      # print an installed package's documentation
 tlib doctor                    # check dependencies
 ```
+
+### Bare repo names
+
+You don't need to know who owns a repo. `tlib install my-tool`,
+`tlib update my-tool`, `tlib uninstall my-tool` and `tlib docs my-tool` all
+work with just the name:
+
+- If a package with that repo name is already installed, tlib uses its owner
+  (case doesn't matter). If two installed packages share the name it stops
+  and asks for `Owner/RepoName`.
+- Otherwise, for `install`, tlib searches GitHub for repos with exactly that
+  name that have an `info.xml` or `make.sh`, ranks the default owner first,
+  then owners you've already installed from, then by stars, and **asks you to
+  confirm** which one before installing anything. With no terminal to ask on
+  (a script or pipe) it prints the candidates and installs nothing; use
+  `Owner/RepoName` there.
 
 ## Publishing your own repo
 
@@ -150,7 +166,7 @@ Add `doc="README.md"` to `<package>` (and/or `doc="docs/my-tool.md"` to a
 |---|---|---|
 | `TLIB_INSTALL_DIR` | `~/cmds` | Where installed commands are copied |
 | `TLIB_CACHE_DIR` | `~/.tlib` | Where repo downloads and install manifests live |
-| `TLIB_DEFAULT_OWNER` | `Bluegrayfoo` | GitHub owner assumed when `install` is given a bare repo name |
+| `TLIB_DEFAULT_OWNER` | `Bluegrayfoo` | Owner listed first when a bare repo name is searched on GitHub |
 | `TLIB_COLOR` | `always` | `never` disables colored progress output |
 
 ### All `install` forms

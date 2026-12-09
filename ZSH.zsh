@@ -27,6 +27,10 @@ Usage:
   tlib doctor
   tlib local /path/to/repo
 
+A bare RepoName needs no owner: tlib uses the owner of the package you already
+have installed, otherwise it searches GitHub for repos with exactly that name
+that tlib can install, lists them, and asks you to confirm before installing.
+
 tlib docs prints the documentation a package links from its info.xml
 (doc="README.md" on <package>, or doc="docs/cmd.md" on a <command>).
 With no argument it lists which installed packages have documentation.
@@ -190,6 +194,25 @@ require_xcode_clt() {
   xcode_clt_installed || die "Xcode Command Line Tools are required for $why (run: xcode-select --install)"
 }
 
+# Installed packages (owner/repo, one per line) whose repo name matches NAME, ignoring case.
+# `tlib local` installs are skipped: they have no GitHub owner.
+installed_modules_named() {
+  local name="${1:l}"
+  local manifest key
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    key="$(grep '^module=' "$manifest" || true)"
+    key="${key#module=}"
+    [[ "$key" == local/* ]] && continue
+    [ "${${key#*/}:l}" = "$name" ] && print -- "$key"
+  done
+  return 0
+}
+
+# A bare name is a spec with no owner: not Owner/Repo, not a URL.
+is_bare_repo_name() {
+  [[ "$1" != */* && "$1" != *:* ]]
+}
+
 repo_parts_from_spec() {
   local spec="$1"
   local cleaned="$spec"
@@ -210,6 +233,18 @@ repo_parts_from_spec() {
     owner="$DEFAULT_OWNER"
     repo="$cleaned"
     rest="$repo"
+    # A bare name that is already installed means that package's owner, not the default owner.
+    local -a installed
+    installed=("${(@f)$(installed_modules_named "$cleaned")}")
+    if [ -n "${installed[1]:-}" ]; then
+      if [ "${#installed}" -gt 1 ]; then
+        print -u2 -- "tlib: '$cleaned' matches several installed packages (${(j:, :)installed}); use Owner/RepoName"
+        return 1
+      fi
+      owner="${installed[1]%%/*}"
+      repo="${installed[1]#*/}"
+      rest="$repo"
+    fi
   fi
   local branch="main"
 
@@ -876,9 +911,118 @@ install_repo_dir() {
   fi
 }
 
+# For a bare name that is not installed yet: search GitHub for repos with exactly that name
+# that tlib can install (info.xml or make.sh), show them, and only continue once the user
+# picks one. Prints the chosen spec (Owner/Repo, or a raw URL when the default branch is not main).
+discover_repo_spec() {
+  local name="$1"
+  local script
+  have python3 || die "python3 is required to search GitHub for '$name'; use Owner/RepoName"
+  script="$(cat <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+name, default_owner = sys.argv[1], sys.argv[2]
+known_owners = {o.lower() for o in sys.argv[3].split(",") if o}
+
+def err(message):
+    print(message, file=sys.stderr)
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "tlib"})
+    return urllib.request.urlopen(request, timeout=15)
+
+# GitHub's name search also returns every repo that merely contains the words, ranked by stars,
+# so an exact match can sit several pages down. Read up to 5 pages of 100 and keep exact names.
+items = []
+try:
+    query = urllib.parse.quote(f"{name} in:name")
+    for page in range(1, 6):
+        with fetch(f"https://api.github.com/search/repositories?q={query}&sort=stars&per_page=100&page={page}") as response:
+            batch = json.load(response)["items"]
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+except urllib.error.HTTPError as exc:
+    hint = " (rate limited, try again in a minute)" if exc.code in (403, 429) else ""
+    err(f"tlib: GitHub search failed: HTTP {exc.code}{hint}. Use Owner/RepoName instead.")
+    sys.exit(2)
+except Exception as exc:
+    err(f"tlib: GitHub search failed: {exc}. Use Owner/RepoName instead.")
+    sys.exit(2)
+
+def installable(item):
+    base = f"https://raw.githubusercontent.com/{item['full_name']}/{item['default_branch']}/"
+    for filename in ("info.xml", "make.sh"):
+        try:
+            with fetch(base + filename) as response:
+                response.read(1)
+            return True
+        except Exception:
+            continue
+    return False
+
+exact = [i for i in items if i["name"].lower() == name.lower() and not i["fork"]]
+candidates = [i for i in exact[:30] if installable(i)]
+# Trust order: the default owner, then owners you have already installed from, then by stars.
+candidates.sort(key=lambda i: (
+    i["owner"]["login"].lower() != default_owner.lower(),
+    i["owner"]["login"].lower() not in known_owners,
+    -i["stargazers_count"],
+))
+candidates = candidates[:8]
+if not candidates:
+    err(f"tlib: no installable repo named '{name}' found on GitHub (looked for an info.xml or make.sh). Use Owner/RepoName if it lives elsewhere.")
+    sys.exit(1)
+
+err(f"No installed package is named '{name}'. Found on GitHub:")
+for number, item in enumerate(candidates, 1):
+    description = (item["description"] or "no description")[:70]
+    err(f"  {number}) {item['full_name']}  ({item['stargazers_count']} stars, updated {item['pushed_at'][:10]})  {description}")
+
+if not (sys.stdin.isatty() and sys.stderr.isatty()):
+    err("Run again with Owner/RepoName to choose one (tlib will not pick for you without a prompt).")
+    sys.exit(3)
+
+err("tlib installs and runs code from the repo you pick. Only continue if you trust its owner.")
+if len(candidates) == 1:
+    sys.stderr.write("Is this the right one? Install it? [y/N] ")
+else:
+    sys.stderr.write(f"Which one is right? [1-{len(candidates)}, or q to cancel] ")
+sys.stderr.flush()
+answer = sys.stdin.readline().strip().lower()
+if len(candidates) == 1:
+    chosen = candidates[0] if answer in ("y", "yes") else None
+else:
+    chosen = candidates[int(answer) - 1] if answer.isdigit() and 1 <= int(answer) <= len(candidates) else None
+if chosen is None:
+    err("tlib: cancelled")
+    sys.exit(1)
+if chosen["default_branch"] == "main":
+    print(chosen["full_name"])
+else:
+    print(f"https://raw.githubusercontent.com/{chosen['full_name']}/{chosen['default_branch']}/")
+PY
+)"
+  local manifest key
+  local -a owners
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    key="$(grep '^module=' "$manifest" || true)"
+    key="${key#module=}"
+    [[ "$key" == local/* || "$key" != */* ]] || owners+=("${key%%/*}")
+  done
+  python3 -c "$script" "$name" "$DEFAULT_OWNER" "${(j:,:)${(u)owners}}"
+}
+
 install_spec() {
   local spec="$1"
   local parts owner repo branch key repo_dir sha_file sha
+  if is_bare_repo_name "$spec" && [ -z "$(installed_modules_named "$spec")" ]; then
+    spec="$(discover_repo_spec "$spec")" || exit 1
+  fi
   parts="$(repo_parts_from_spec "$spec")" || die "expected RepoName, Bluegrayfoo/RepoName, or a GitHub URL"
   owner="${parts[(w)1]}"
   repo="${parts[(w)2]}"
