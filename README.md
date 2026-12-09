@@ -65,6 +65,18 @@ pulls the latest `ZSH.zsh` from this repo and overwrites your installed
 `tlib` with it (backing up the old one first as `<path>.bak`), or says
 it's already up to date if nothing changed.
 
+> **Linux/Windows:** untested, but `tlib`'s core install logic (`zsh`,
+> `curl`, `tar`, `python3`) is plain cross-platform Unix tooling, so it
+> should mostly work on Linux — except `zsh` usually isn't installed by
+> default there (`apt install zsh` or your distro's equivalent first),
+> and `language="objc"` in `info.xml` never will work outside macOS,
+> since it links against Apple-only frameworks (`AppKit`/`Foundation`).
+> The optional-toolchain section below is macOS-specific as written
+> (`xcode-select`, and the Go step's filename is hardcoded to `darwin`)
+> — substitute your distro's package manager and the `linux` Go tarball
+> instead. Windows isn't supported at all without something like WSL —
+> `tlib` assumes a real Unix shell.
+
 <details>
 <summary>Only if `tlib doctor` warns about a missing compiler</summary>
 
