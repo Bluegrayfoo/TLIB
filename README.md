@@ -108,6 +108,7 @@ tlib install RepoName          # or Owner/RepoName, or a github.com URL
 tlib update RepoName           # reinstall only if the repo has new commits
 tlib updateScan                # check every installed repo for new commits
 tlib uninstall RepoName
+tlib docs [CommandOrRepo]      # print an installed package's documentation
 tlib doctor                    # check dependencies
 ```
 
@@ -136,6 +137,9 @@ as-is, Python/Node/Ruby/etc. get wrapped in a shim that execs the right
 interpreter, and C/C++/Objective-C/Swift/Go/Rust get compiled. A command
 can also use `build="some shell command"` instead of `source`, if it
 needs a build step first.
+
+Add `doc="README.md"` to `<package>` (and/or `doc="docs/my-tool.md"` to a
+`<command>`) and users can read it in the terminal with `tlib docs my-tool`.
 
 <details>
 <summary>Full reference (env vars, exact info.xml spec, legacy repo shape)</summary>

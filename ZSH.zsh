@@ -21,8 +21,15 @@ Usage:
   tlib updateScan
   tlib updateScan --apply
   tlib uninstall RepoName
+  tlib docs
+  tlib docs CommandName
+  tlib docs RepoName
   tlib doctor
   tlib local /path/to/repo
+
+tlib docs prints the documentation a package links from its info.xml
+(doc="README.md" on <package>, or doc="docs/cmd.md" on a <command>).
+With no argument it lists which installed packages have documentation.
 
 Preferred repo shape:
   info.xml
@@ -725,6 +732,7 @@ def parse_commands(root):
             "sources": value(elem, "sources"),
             "frameworks": value(elem, "frameworks"),
             "chmod": value(elem, "chmod", "executable"),
+            "doc": value(elem, "doc", "docs", "documentation"),
         }
         if not command["source"] and not command["build"] and not command["output"]:
             fail(f"command '{name}' needs source, build, or output")
@@ -778,14 +786,41 @@ for command in commands:
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     installed_names.append(name)
 
+# Documentation linked from info.xml: doc="path" on <package> and/or on each <command>.
+# Copied into $TLIB_CACHE_DIR/docs/<owner>__<repo>/ so `tlib docs` works offline.
+doc_entries = []
+package_elem = next((elem for elem in root.iter() if tag(elem) == "package"), root)
+package_doc = value(package_elem, "doc", "docs", "documentation")
+if package_doc:
+    doc_entries.append(("package", package_doc, "the package"))
+for command in commands:
+    if command["doc"]:
+        doc_entries.append((command["name"], command["doc"], f"command '{command['name']}'"))
+
 manifest_dir.mkdir(parents=True, exist_ok=True)
 manifest_name = module_key.replace("/", "__")
+docs_dir = manifest_dir.parent / "docs" / manifest_name
+shutil.rmtree(docs_dir, ignore_errors=True)
+doc_tokens = []
+for doc_name, doc_text, doc_owner in doc_entries:
+    doc_src = rel_path(doc_text, f"doc for {doc_owner}")
+    if not doc_src.is_file():
+        fail(f"declared doc for {doc_owner} does not exist: {doc_text}")
+    if repo not in doc_src.resolve().parents:
+        fail(f"doc for {doc_owner} must stay inside the repo: {doc_text}")
+    doc_rel = doc_src.relative_to(repo)
+    doc_dst = docs_dir / doc_rel
+    doc_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(doc_src, doc_dst)
+    doc_tokens.append(shlex.quote(f"{doc_name}={doc_rel}"))
+
 (manifest_dir / manifest_name).write_text(
     "module=" + module_key + "\n"
     "installed_at=" + __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n"
     "install_dir=" + str(install_dir) + "\n"
     "commands=" + " ".join(shlex.quote(name) for name in installed_names) + "\n"
     "metadata=info.xml\n"
+    + ("docs=" + " ".join(doc_tokens) + "\n" if doc_tokens else "")
 )
 print("Installed: " + ", ".join(installed_names))
 PY
@@ -978,7 +1013,116 @@ uninstall_spec() {
     run_step "Removing $command" "Removed $command" "Uninstall failed" rm -f "$INSTALL_DIR/$command" || return 1
   done
   rm -f "$manifest"
+  rm -rf "$CACHE_DIR/docs/${key//\//__}"
   finish_progress "Done. Uninstalled $key."
+}
+
+# Prints the stored doc file for NAME ("package" or a command name) of module KEY, if one was linked.
+doc_file_for() {
+  local key="$1"
+  local name="$2"
+  local manifest="$(manifest_path_for_key "$key")"
+  local line docs token entry
+  [ -f "$manifest" ] || return 1
+  line="$(grep '^docs=' "$manifest" || true)"
+  docs="${line#docs=}"
+  for token in ${(z)docs}; do
+    entry="${(Q)token}"
+    if [ "${entry%%=*}" = "$name" ]; then
+      print -- "$CACHE_DIR/docs/${key//\//__}/${entry#*=}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Names (package and commands) of module KEY that have docs linked.
+doc_names_for() {
+  local manifest="$(manifest_path_for_key "$1")"
+  local line token entry
+  [ -f "$manifest" ] || return 0
+  line="$(grep '^docs=' "$manifest" || true)"
+  for token in ${(z)${line#docs=}}; do
+    entry="${(Q)token}"
+    print -- "${entry%%=*}"
+  done
+}
+
+print_doc_file() {
+  local file="$1"
+  [ -f "$file" ] || die "documentation file is missing: $file (reinstall with: tlib update)"
+  if [ -t 1 ] && have less; then
+    less -FRX "$file"
+  else
+    cat "$file"
+  fi
+}
+
+list_docs() {
+  local manifest key name file found=0
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    key="$(sed -n 's/^module=//p' "$manifest" | head -1)"
+    [ -n "$key" ] || continue
+    local names=("${(@f)$(doc_names_for "$key")}")
+    [ -n "${names[1]:-}" ] || continue
+    found=1
+    print -- "$key"
+    for name in $names; do
+      file="$(doc_file_for "$key" "$name")"
+      print -- "  ${(r:18:)name} ${file#$CACHE_DIR/docs/${key//\//__}/}"
+    done
+  done
+  [ "$found" -eq 1 ] || print -- "No installed package links documentation in its info.xml."
+}
+
+# tlib docs [CommandOrRepo]: print the documentation an installed package linked from info.xml.
+show_docs() {
+  local target="${1:-}"
+  local manifest key line commands command file match_key="" parts owner repo
+  if [ -z "$target" ]; then
+    list_docs
+    return
+  fi
+
+  # 1. an installed command name: its own doc, else its package's doc
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    line="$(grep '^commands=' "$manifest" || true)"
+    commands="${line#commands=}"
+    for command in ${(z)commands}; do
+      if [ "$command" = "$target" ]; then
+        match_key="$(sed -n 's/^module=//p' "$manifest" | head -1)"
+        break 2
+      fi
+    done
+  done
+  if [ -n "$match_key" ]; then
+    if file="$(doc_file_for "$match_key" "$target")"; then
+      print_doc_file "$file"
+      return
+    fi
+    if file="$(doc_file_for "$match_key" package)"; then
+      print -u2 -- "tlib: no documentation linked for command '$target'; showing the documentation for $match_key"
+      print_doc_file "$file"
+      return
+    fi
+    die "'$target' (from $match_key) has no documentation linked in its info.xml"
+  fi
+
+  # 2. an installed package (RepoName, Owner/RepoName or URL): its package doc
+  parts="$(repo_parts_from_spec "$target")" || die "expected an installed command, RepoName, or Owner/RepoName"
+  owner="${parts[(w)1]}"
+  repo="${parts[(w)2]}"
+  key="$(module_key_from_parts "$owner" "$repo")"
+  [ -f "$(manifest_path_for_key "$key")" ] || die "'$target' is not an installed command or package"
+  if file="$(doc_file_for "$key" package)"; then
+    print_doc_file "$file"
+    return
+  fi
+  local names=("${(@f)$(doc_names_for "$key")}")
+  if [ -n "${names[1]:-}" ]; then
+    die "$key has no package documentation; documented commands: ${names[*]} (try: tlib docs ${names[1]})"
+  fi
+  die "$key has no documentation linked in its info.xml"
 }
 
 doctor() {
@@ -1030,6 +1174,10 @@ main() {
     uninstall)
       [ "$#" -eq 2 ] || die "usage: tlib uninstall RepoName"
       uninstall_spec "$2"
+      ;;
+    docs)
+      [ "$#" -le 2 ] || die "usage: tlib docs [CommandOrRepo]"
+      show_docs "${2:-}"
       ;;
     doctor)
       doctor

@@ -581,6 +581,43 @@ Full alias table:
 | `build` | `build-command` |
 | `output` | `out`, `binary`, `install-from` |
 | `args` | `compiler-args`, `flags` |
+| `doc` | `docs`, `documentation` |
+
+### 2.5 Documentation (`doc`) and `tlib docs`
+
+Link a plain-text or Markdown file from `info.xml` and anyone who installed
+your package can print it in their terminal with `tlib docs`:
+
+```xml
+<package name="my-tool" version="1.0.0" doc="README.md">
+  <commands>
+    <command name="my-tool" source="my-tool.js" language="node" doc="docs/my-tool.md"/>
+    <command name="my-tool-stop" language="shell" source="bin/my-tool-stop"/>
+  </commands>
+</package>
+```
+
+- `doc` on `<package>` is the package-level documentation. `doc` on a
+  `<command>` documents just that command. Both are optional, and the
+  path must be a file inside the repo (relative, no `..`).
+- It can also be written as a child element, e.g. `<doc>docs/my-tool.md</doc>`.
+- At install time tlib checks that each linked file exists and copies it to
+  `$TLIB_CACHE_DIR/docs/<owner>__<repo>/`, so `tlib docs` works offline and
+  `tlib uninstall` removes it again.
+
+What users type:
+
+```
+tlib docs                  # list installed packages that link documentation
+tlib docs my-tool          # an installed command: its own doc
+tlib docs my-tool-stop     # no doc of its own: falls back to the package doc
+tlib docs Owner/my-tool    # a package: its package-level doc
+```
+
+Output goes straight to stdout (paged with `less -FRX` when it is a
+terminal and longer than one screen), so it also works in pipes:
+`tlib docs my-tool | grep -i port`. A note about falling back to the
+package doc is printed on stderr.
 
 ---
 
@@ -823,6 +860,9 @@ write):
 | `command #N has invalid or missing name` | Name has illegal characters, or couldn't be derived from `source` | Use only `A-Za-z0-9._+-`, or set `name=` explicitly |
 | `... must be a relative path inside the repo` | A `source`/`output`/`sources` path is absolute or contains `..` | Use a path relative to the repo root, no `../` — see the 2.3 example |
 | `declared output for command '<name>' does not exist` | Your `output=` points at a file that isn't actually there after the build | Check the path, check your build actually produces it, check it isn't `.gitignore`d |
+| `declared doc for the package does not exist: <path>` (or `... for command '<name>'`) | A `doc` attribute points at a file that isn't in the repo | Check the path and spelling, and that the file is committed |
+| `doc for ... must be a relative path inside the repo` | A `doc` path is absolute, contains `..`, or is a symlink that leaves the repo | Use a real file inside the repo, relative to its root |
+| `tlib docs`: `'<name>' has no documentation linked in its info.xml` | The package/command has no `doc` (or the install predates this feature) | Add `doc="..."` and run `tlib update <repo>` |
 | `command '<name>' did not produce an executable; add output=...` | `tlib` searched the default candidate paths and found nothing | Set `output=` explicitly |
 | `<lang> is required for <lang> command '<name>'` | Compiler/interpreter for that language isn't installed | List it in `<requires>` so this surfaces earlier, as a warning instead of a hard failure |
 | Works with `tlib local`, fails with `tlib install knittingCat/stock-checker` | The version on GitHub differs from your working copy — usually uncommitted changes, or you're testing the wrong branch | Commit and push everything, then re-test the real install command |
