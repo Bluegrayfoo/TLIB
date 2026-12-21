@@ -21,8 +21,19 @@ Usage:
   tlib updateScan
   tlib updateScan --apply
   tlib uninstall RepoName
+  tlib docs
+  tlib docs CommandName
+  tlib docs RepoName
   tlib doctor
   tlib local /path/to/repo
+
+A bare RepoName needs no owner: tlib uses the owner of the package you already
+have installed, otherwise it searches GitHub for repos with exactly that name
+that tlib can install, lists them, and asks you to confirm before installing.
+
+tlib docs prints the documentation a package links from its info.xml
+(doc="README.md" on <package>, or doc="docs/cmd.md" on a <command>).
+With no argument it lists which installed packages have documentation.
 
 Preferred repo shape:
   info.xml
@@ -183,6 +194,25 @@ require_xcode_clt() {
   xcode_clt_installed || die "Xcode Command Line Tools are required for $why (run: xcode-select --install)"
 }
 
+# Installed packages (owner/repo, one per line) whose repo name matches NAME, ignoring case.
+# `tlib local` installs are skipped: they have no GitHub owner.
+installed_modules_named() {
+  local name="${1:l}"
+  local manifest key
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    key="$(grep '^module=' "$manifest" || true)"
+    key="${key#module=}"
+    [[ "$key" == local/* ]] && continue
+    [ "${${key#*/}:l}" = "$name" ] && print -- "$key"
+  done
+  return 0
+}
+
+# A bare name is a spec with no owner: not Owner/Repo, not a URL.
+is_bare_repo_name() {
+  [[ "$1" != */* && "$1" != *:* ]]
+}
+
 repo_parts_from_spec() {
   local spec="$1"
   local cleaned="$spec"
@@ -203,6 +233,18 @@ repo_parts_from_spec() {
     owner="$DEFAULT_OWNER"
     repo="$cleaned"
     rest="$repo"
+    # A bare name that is already installed means that package's owner, not the default owner.
+    local -a installed
+    installed=("${(@f)$(installed_modules_named "$cleaned")}")
+    if [ -n "${installed[1]:-}" ]; then
+      if [ "${#installed}" -gt 1 ]; then
+        print -u2 -- "tlib: '$cleaned' matches several installed packages (${(j:, :)installed}); use Owner/RepoName"
+        return 1
+      fi
+      owner="${installed[1]%%/*}"
+      repo="${installed[1]#*/}"
+      rest="$repo"
+    fi
   fi
   local branch="main"
 
@@ -725,6 +767,7 @@ def parse_commands(root):
             "sources": value(elem, "sources"),
             "frameworks": value(elem, "frameworks"),
             "chmod": value(elem, "chmod", "executable"),
+            "doc": value(elem, "doc", "docs", "documentation"),
         }
         if not command["source"] and not command["build"] and not command["output"]:
             fail(f"command '{name}' needs source, build, or output")
@@ -778,14 +821,41 @@ for command in commands:
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     installed_names.append(name)
 
+# Documentation linked from info.xml: doc="path" on <package> and/or on each <command>.
+# Copied into $TLIB_CACHE_DIR/docs/<owner>__<repo>/ so `tlib docs` works offline.
+doc_entries = []
+package_elem = next((elem for elem in root.iter() if tag(elem) == "package"), root)
+package_doc = value(package_elem, "doc", "docs", "documentation")
+if package_doc:
+    doc_entries.append(("package", package_doc, "the package"))
+for command in commands:
+    if command["doc"]:
+        doc_entries.append((command["name"], command["doc"], f"command '{command['name']}'"))
+
 manifest_dir.mkdir(parents=True, exist_ok=True)
 manifest_name = module_key.replace("/", "__")
+docs_dir = manifest_dir.parent / "docs" / manifest_name
+shutil.rmtree(docs_dir, ignore_errors=True)
+doc_tokens = []
+for doc_name, doc_text, doc_owner in doc_entries:
+    doc_src = rel_path(doc_text, f"doc for {doc_owner}")
+    if not doc_src.is_file():
+        fail(f"declared doc for {doc_owner} does not exist: {doc_text}")
+    if repo not in doc_src.resolve().parents:
+        fail(f"doc for {doc_owner} must stay inside the repo: {doc_text}")
+    doc_rel = doc_src.relative_to(repo)
+    doc_dst = docs_dir / doc_rel
+    doc_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(doc_src, doc_dst)
+    doc_tokens.append(shlex.quote(f"{doc_name}={doc_rel}"))
+
 (manifest_dir / manifest_name).write_text(
     "module=" + module_key + "\n"
     "installed_at=" + __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n"
     "install_dir=" + str(install_dir) + "\n"
     "commands=" + " ".join(shlex.quote(name) for name in installed_names) + "\n"
     "metadata=info.xml\n"
+    + ("docs=" + " ".join(doc_tokens) + "\n" if doc_tokens else "")
 )
 print("Installed: " + ", ".join(installed_names))
 PY
@@ -841,9 +911,118 @@ install_repo_dir() {
   fi
 }
 
+# For a bare name that is not installed yet: search GitHub for repos with exactly that name
+# that tlib can install (info.xml or make.sh), show them, and only continue once the user
+# picks one. Prints the chosen spec (Owner/Repo, or a raw URL when the default branch is not main).
+discover_repo_spec() {
+  local name="$1"
+  local script
+  have python3 || die "python3 is required to search GitHub for '$name'; use Owner/RepoName"
+  script="$(cat <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+name, default_owner = sys.argv[1], sys.argv[2]
+known_owners = {o.lower() for o in sys.argv[3].split(",") if o}
+
+def err(message):
+    print(message, file=sys.stderr)
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "tlib"})
+    return urllib.request.urlopen(request, timeout=15)
+
+# GitHub's name search also returns every repo that merely contains the words, ranked by stars,
+# so an exact match can sit several pages down. Read up to 5 pages of 100 and keep exact names.
+items = []
+try:
+    query = urllib.parse.quote(f"{name} in:name")
+    for page in range(1, 6):
+        with fetch(f"https://api.github.com/search/repositories?q={query}&sort=stars&per_page=100&page={page}") as response:
+            batch = json.load(response)["items"]
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+except urllib.error.HTTPError as exc:
+    hint = " (rate limited, try again in a minute)" if exc.code in (403, 429) else ""
+    err(f"tlib: GitHub search failed: HTTP {exc.code}{hint}. Use Owner/RepoName instead.")
+    sys.exit(2)
+except Exception as exc:
+    err(f"tlib: GitHub search failed: {exc}. Use Owner/RepoName instead.")
+    sys.exit(2)
+
+def installable(item):
+    base = f"https://raw.githubusercontent.com/{item['full_name']}/{item['default_branch']}/"
+    for filename in ("info.xml", "make.sh"):
+        try:
+            with fetch(base + filename) as response:
+                response.read(1)
+            return True
+        except Exception:
+            continue
+    return False
+
+exact = [i for i in items if i["name"].lower() == name.lower() and not i["fork"]]
+candidates = [i for i in exact[:30] if installable(i)]
+# Trust order: the default owner, then owners you have already installed from, then by stars.
+candidates.sort(key=lambda i: (
+    i["owner"]["login"].lower() != default_owner.lower(),
+    i["owner"]["login"].lower() not in known_owners,
+    -i["stargazers_count"],
+))
+candidates = candidates[:8]
+if not candidates:
+    err(f"tlib: no installable repo named '{name}' found on GitHub (looked for an info.xml or make.sh). Use Owner/RepoName if it lives elsewhere.")
+    sys.exit(1)
+
+err(f"No installed package is named '{name}'. Found on GitHub:")
+for number, item in enumerate(candidates, 1):
+    description = (item["description"] or "no description")[:70]
+    err(f"  {number}) {item['full_name']}  ({item['stargazers_count']} stars, updated {item['pushed_at'][:10]})  {description}")
+
+if not (sys.stdin.isatty() and sys.stderr.isatty()):
+    err("Run again with Owner/RepoName to choose one (tlib will not pick for you without a prompt).")
+    sys.exit(3)
+
+err("tlib installs and runs code from the repo you pick. Only continue if you trust its owner.")
+if len(candidates) == 1:
+    sys.stderr.write("Is this the right one? Install it? [y/N] ")
+else:
+    sys.stderr.write(f"Which one is right? [1-{len(candidates)}, or q to cancel] ")
+sys.stderr.flush()
+answer = sys.stdin.readline().strip().lower()
+if len(candidates) == 1:
+    chosen = candidates[0] if answer in ("y", "yes") else None
+else:
+    chosen = candidates[int(answer) - 1] if answer.isdigit() and 1 <= int(answer) <= len(candidates) else None
+if chosen is None:
+    err("tlib: cancelled")
+    sys.exit(1)
+if chosen["default_branch"] == "main":
+    print(chosen["full_name"])
+else:
+    print(f"https://raw.githubusercontent.com/{chosen['full_name']}/{chosen['default_branch']}/")
+PY
+)"
+  local manifest key
+  local -a owners
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    key="$(grep '^module=' "$manifest" || true)"
+    key="${key#module=}"
+    [[ "$key" == local/* || "$key" != */* ]] || owners+=("${key%%/*}")
+  done
+  python3 -c "$script" "$name" "$DEFAULT_OWNER" "${(j:,:)${(u)owners}}"
+}
+
 install_spec() {
   local spec="$1"
   local parts owner repo branch key repo_dir sha_file sha
+  if is_bare_repo_name "$spec" && [ -z "$(installed_modules_named "$spec")" ]; then
+    spec="$(discover_repo_spec "$spec")" || exit 1
+  fi
   parts="$(repo_parts_from_spec "$spec")" || die "expected RepoName, Bluegrayfoo/RepoName, or a GitHub URL"
   owner="${parts[(w)1]}"
   repo="${parts[(w)2]}"
@@ -978,7 +1157,116 @@ uninstall_spec() {
     run_step "Removing $command" "Removed $command" "Uninstall failed" rm -f "$INSTALL_DIR/$command" || return 1
   done
   rm -f "$manifest"
+  rm -rf "$CACHE_DIR/docs/${key//\//__}"
   finish_progress "Done. Uninstalled $key."
+}
+
+# Prints the stored doc file for NAME ("package" or a command name) of module KEY, if one was linked.
+doc_file_for() {
+  local key="$1"
+  local name="$2"
+  local manifest="$(manifest_path_for_key "$key")"
+  local line docs token entry
+  [ -f "$manifest" ] || return 1
+  line="$(grep '^docs=' "$manifest" || true)"
+  docs="${line#docs=}"
+  for token in ${(z)docs}; do
+    entry="${(Q)token}"
+    if [ "${entry%%=*}" = "$name" ]; then
+      print -- "$CACHE_DIR/docs/${key//\//__}/${entry#*=}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Names (package and commands) of module KEY that have docs linked.
+doc_names_for() {
+  local manifest="$(manifest_path_for_key "$1")"
+  local line token entry
+  [ -f "$manifest" ] || return 0
+  line="$(grep '^docs=' "$manifest" || true)"
+  for token in ${(z)${line#docs=}}; do
+    entry="${(Q)token}"
+    print -- "${entry%%=*}"
+  done
+}
+
+print_doc_file() {
+  local file="$1"
+  [ -f "$file" ] || die "documentation file is missing: $file (reinstall with: tlib update)"
+  if [ -t 1 ] && have less; then
+    less -FRX "$file"
+  else
+    cat "$file"
+  fi
+}
+
+list_docs() {
+  local manifest key name file found=0
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    key="$(sed -n 's/^module=//p' "$manifest" | head -1)"
+    [ -n "$key" ] || continue
+    local names=("${(@f)$(doc_names_for "$key")}")
+    [ -n "${names[1]:-}" ] || continue
+    found=1
+    print -- "$key"
+    for name in $names; do
+      file="$(doc_file_for "$key" "$name")"
+      print -- "  ${(r:18:)name} ${file#$CACHE_DIR/docs/${key//\//__}/}"
+    done
+  done
+  [ "$found" -eq 1 ] || print -- "No installed package links documentation in its info.xml."
+}
+
+# tlib docs [CommandOrRepo]: print the documentation an installed package linked from info.xml.
+show_docs() {
+  local target="${1:-}"
+  local manifest key line commands command file match_key="" parts owner repo
+  if [ -z "$target" ]; then
+    list_docs
+    return
+  fi
+
+  # 1. an installed command name: its own doc, else its package's doc
+  for manifest in "$MANIFEST_DIR"/*(N); do
+    line="$(grep '^commands=' "$manifest" || true)"
+    commands="${line#commands=}"
+    for command in ${(z)commands}; do
+      if [ "$command" = "$target" ]; then
+        match_key="$(sed -n 's/^module=//p' "$manifest" | head -1)"
+        break 2
+      fi
+    done
+  done
+  if [ -n "$match_key" ]; then
+    if file="$(doc_file_for "$match_key" "$target")"; then
+      print_doc_file "$file"
+      return
+    fi
+    if file="$(doc_file_for "$match_key" package)"; then
+      print -u2 -- "tlib: no documentation linked for command '$target'; showing the documentation for $match_key"
+      print_doc_file "$file"
+      return
+    fi
+    die "'$target' (from $match_key) has no documentation linked in its info.xml"
+  fi
+
+  # 2. an installed package (RepoName, Owner/RepoName or URL): its package doc
+  parts="$(repo_parts_from_spec "$target")" || die "expected an installed command, RepoName, or Owner/RepoName"
+  owner="${parts[(w)1]}"
+  repo="${parts[(w)2]}"
+  key="$(module_key_from_parts "$owner" "$repo")"
+  [ -f "$(manifest_path_for_key "$key")" ] || die "'$target' is not an installed command or package"
+  if file="$(doc_file_for "$key" package)"; then
+    print_doc_file "$file"
+    return
+  fi
+  local names=("${(@f)$(doc_names_for "$key")}")
+  if [ -n "${names[1]:-}" ]; then
+    die "$key has no package documentation; documented commands: ${names[*]} (try: tlib docs ${names[1]})"
+  fi
+  die "$key has no documentation linked in its info.xml"
 }
 
 doctor() {
@@ -1030,6 +1318,10 @@ main() {
     uninstall)
       [ "$#" -eq 2 ] || die "usage: tlib uninstall RepoName"
       uninstall_spec "$2"
+      ;;
+    docs)
+      [ "$#" -le 2 ] || die "usage: tlib docs [CommandOrRepo]"
+      show_docs "${2:-}"
       ;;
     doctor)
       doctor
